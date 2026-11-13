@@ -328,6 +328,9 @@ export async function registrarCustoDeVendaExistente(saleId: string, actorLabel:
 /** Origem e chave externa das despesas que nascem do custo de catalogo. */
 export const ORIGEM_CUSTO_VENDA = "SALE_COST";
 
+/** O custo do birô sai sempre por Pix. */
+export const FORMA_CUSTO_VENDA = "pix";
+
 /**
  * Lanca a despesa do custo de cada item da venda.
  *
@@ -352,6 +355,10 @@ async function registrarCustoDaVenda(
 ): Promise<void> {
   const itens = await tx.saleItem.findMany({ where: { saleId: params.saleId } });
 
+  // O birô é pago sempre por Pix. Sem a forma de pagamento o lançamento entra
+  // como "—" no extrato e não dá para conciliar com o extrato do banco.
+  const pix = await tx.paymentMethod.findUnique({ where: { key: FORMA_CUSTO_VENDA } });
+
   for (const item of itens) {
     const custo = toCents(item.unitCost).times(item.quantity);
     if (custo.lessThanOrEqualTo(0)) continue;
@@ -367,6 +374,7 @@ async function registrarCustoDaVenda(
         description: `Custo — ${item.description} (${params.saleCode})`,
         customerId: params.customerId,
         categoryId: categoria?.id ?? null,
+        paymentMethodId: pix?.id ?? null,
         expectedAmount: custo.toFixed(2),
         settledAmount: custo.toFixed(2),
         dueDate: params.quando,
