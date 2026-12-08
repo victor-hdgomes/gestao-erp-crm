@@ -22,6 +22,72 @@ números dos contratos e parcelas, nunca mantém uma segunda contabilidade.
 Nomes de código, arquivos e comentários em inglês. Interface inteiramente em
 português brasileiro.
 
+## Arquitetura
+
+Três peças, cada uma fazendo o que sabe fazer:
+
+| Peça | Onde roda | O que tem |
+| --- | --- | --- |
+| ERP + CRM | Vercel | a aplicação Next.js |
+| Banco do ERP | Supabase | PostgreSQL gerenciado |
+| Automação | VPS Hostinger | n8n, Evolution API, e o Postgres e Redis **deles** |
+
+**A fronteira é a API REST, nunca o banco.** O n8n e o Leona Flow não tocam no
+PostgreSQL do ERP. Se tocassem, as regras de negócio — soma de parcelas, saldo da
+alocação, status do contrato — existiriam em dois lugares e um dia divergiriam.
+Toda automação entra por `/api/v1/*` e passa exatamente pelas mesmas validações que
+a interface usa: o que a tela recusa, a API recusa.
+
+Consequência prática: o VPS sobe o Postgres e o Redis dele próprio. Sessão de
+WhatsApp e histórico de execução de workflow são dados de outra natureza, e
+falantes demais para dividir conexão e egress com o ERP.
+
+## Integrações
+
+### Mercado Pago — pagamento vira receita sozinho
+
+```
+cliente paga  ──→  webhook do Mercado Pago  ──→  n8n  ──→  ERP  ──→  Leona avisa o cliente
+```
+
+**A regra que importa:** um pagamento só vira receita depois que o backend
+**reconsulta o pagamento na API do Mercado Pago** e vê `approved`. Nunca porque o
+cliente voltou para uma URL de sucesso, nunca porque chegou uma notificação. URL de
+retorno e webhook são apenas avisos de que vale a pena ir conferir.
+
+**Contra duplicidade, duas redes independentes:**
+
+1. Assinatura `x-signature` validada por HMAC, e cabeçalho `Idempotency-Key`
+   (`mp-payment-<id>`) — chave já processada devolve a resposta guardada com
+   `meta.idempotent: true` e não cria nada.
+2. Índice único em `(externalProvider, externalId)` — um reenvio com outra chave
+   responde **409**.
+
+Qualquer um dos dois para o fluxo **antes** de avisar o cliente, então a mensagem
+sai uma vez só. O `external_reference` carrega o id da parcela, então o dinheiro cai
+na parcela certa. O ERP é chamado antes da Leona de propósito: é ele que sabe dizer
+se aquele pagamento já tinha sido tratado, e a resposta dele decide se a mensagem sai.
+
+### Leona Flow — automação sem acesso ao banco
+
+API REST autenticada em `/api/v1/integrations/leona/*`: clientes, catálogo, venda com
+contrato e parcelas, transação com alocação automática, documentos e movimentação de
+card no Kanban. Bearer token comparado em **tempo constante**, limite de 60
+requisições por minuto, idempotência por header, e cada chamada gravada em
+`IntegrationEvent` com payload, resposta e tentativas. O contrato é servido em
+[`/api/v1/openapi.json`](src/app/api/v1/openapi.json/route.ts).
+
+### Credenciais — um segredo salvo nunca mais é exibido
+
+Cifradas com **AES-256-GCM** sob uma chave mestra que vive em `APP_ENCRYPTION_KEY`,
+variável de infraestrutura e não campo de tela. No banco fica só
+`v1.<iv>.<authTag>.<ciphertext>`; a interface mostra uma dica com os últimos 4
+caracteres; a API nunca devolve o valor inteiro e nada vai para `localStorage`. A
+auditoria registra *que* a credencial mudou, nunca o conteúdo.
+
+Tudo é configurado em **Configurações › Integrações**, pela interface, sem mexer no
+código e sem novo deploy.
+
 ## Começando
 
 ```bash
